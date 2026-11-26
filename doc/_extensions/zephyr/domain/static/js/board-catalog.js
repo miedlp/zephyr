@@ -19,14 +19,265 @@ function parseMemoryHashParam(hashParams, key, defaultBytes) {
   return kib * MEMORY_KB;
 }
 
-function toggleDisplayMode(btn) {
-  const catalog = document.getElementById("catalog");
-  catalog.classList.toggle("compact");
-  btn.classList.toggle("fa-bars");
-  btn.classList.toggle("fa-th");
-  btn.textContent = catalog.classList.contains("compact")
-    ? " Switch to Card View"
-    : " Switch to Compact View";
+const DISPLAY_MODES = ["card", "compact", "table"];
+const LOCATION_LABELS = { soc: "on-chip", board: "on-board" };
+
+let displayMode = "card";
+let tableRenderPending = false;
+let renderedColumnList = "";
+const hiddenColumns = new Set();
+
+function applyDisplayMode(mode) {
+  displayMode = DISPLAY_MODES.includes(mode) ? mode : "card";
+  if (document.getElementById(`view-${displayMode}`).disabled) displayMode = "card";
+
+  const isTable = displayMode === "table";
+  document.getElementById("catalog").classList.toggle("compact", displayMode === "compact");
+  document.getElementById("catalog").classList.toggle("hidden", isTable);
+  document.getElementById("catalog-table-wrapper").classList.toggle("hidden", !isTable);
+  document.getElementById("table-options").classList.toggle("hidden", !isTable);
+
+  DISPLAY_MODES.forEach((m) => {
+    document.getElementById(`view-${m}`).setAttribute("aria-pressed", String(m === displayMode));
+  });
+}
+
+function setDisplayMode(mode) {
+  applyDisplayMode(mode);
+  renderTable();
+  updateURL();
+}
+
+function escapeHTML(text) {
+  return String(text).replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
+}
+
+function getFeatureSummary(card) {
+  /* Returns {feature_type: {target: {locations, okay, disabled}}} for a board card. Shields only
+   * carry a list of feature types, which map to null (supported, no location or instances). */
+  if (card._featureSummary === undefined) {
+    let summary = {};
+    if (card.classList.contains("shield")) {
+      (card.getAttribute("data-supported-features") || "")
+        .split(" ")
+        .filter(Boolean)
+        .forEach((type) => (summary[type] = null));
+    } else {
+      try {
+        summary = JSON.parse(card.getAttribute("data-feature-summary") || "{}");
+      } catch {
+        summary = {};
+      }
+    }
+    card._featureSummary = summary;
+  }
+  return card._featureSummary;
+}
+
+function shortTargetName(target) {
+  /* Strip the leading board name from a "board/soc/cluster" target */
+  const parts = target.split("/");
+  return parts.length > 1 ? parts.slice(1).join("/") : target;
+}
+
+function featureGroups(entry, allTargets) {
+  /* Group the targets of a board that have identical values for one feature type. A label is only
+   * set when the targets differ, or when the feature is missing on some of them. */
+  if (!entry) return [];
+
+  const groups = new Map();
+  Object.entries(entry).forEach(([target, info]) => {
+    const key = JSON.stringify([info.locations, info.okay, info.disabled]);
+    if (!groups.has(key)) groups.set(key, { info, targets: [] });
+    groups.get(key).targets.push(target);
+  });
+
+  const list = [...groups.values()];
+  const labeled = list.length > 1 || list[0].targets.length < allTargets.length;
+  return list.map(({ info, targets }) => ({
+    ...info,
+    label: labeled ? targets.map(shortTargetName).join(", ") : "",
+  }));
+}
+
+function featureCellHTML(summary, type, allTargets) {
+  if (!(type in summary)) return '<span class="no-feature">no</span>';
+  if (summary[type] === null) return '<span class="chip shield-chip">yes</span>';
+
+  return featureGroups(summary[type], allTargets)
+    .map((group) => {
+      const label = group.label
+        ? `<span class="target-label" title="${escapeHTML(group.label)}">${escapeHTML(group.label)}</span>`
+        : "";
+      const chips = [...group.locations]
+        .sort()
+        .reverse()
+        .map((loc) => {
+          const cls = loc === "soc" ? "onchip" : "onboard";
+          return `<span class="chip ${cls}">${LOCATION_LABELS[loc] || loc}</span>`;
+        })
+        .join("");
+      const okay = group.okay > 0 ? `<span class="count okay-count">${group.okay}</span>` : "";
+      const disabled =
+        group.disabled > 0 ? `<span class="count disabled-count">${group.disabled}</span>` : "";
+      return `<div class="feature-group">${label}${chips}${okay}${disabled}</div>`;
+    })
+    .join("");
+}
+
+function featureCellText(summary, type, allTargets) {
+  if (!(type in summary)) return "no";
+  if (summary[type] === null) return "yes";
+
+  return featureGroups(summary[type], allTargets)
+    .map((group) => {
+      const locations = [...group.locations]
+        .sort()
+        .reverse()
+        .map((loc) => LOCATION_LABELS[loc] || loc)
+        .join(" + ");
+      const counts = [];
+      if (group.okay > 0) counts.push(`${group.okay} enabled`);
+      if (group.disabled > 0) counts.push(`${group.disabled} disabled`);
+      return (
+        (group.label ? `${group.label}: ` : "") +
+        locations +
+        (counts.length ? ` (${counts.join(", ")})` : "")
+      );
+    })
+    .join("; ");
+}
+
+function buildTableModel() {
+  /* Rows are the cards currently matching the filters. Columns are the feature types that at least
+   * one of those rows has, with the ones selected in the filter first. */
+  const rows = Array.from(document.getElementsByClassName("board-card"))
+    .filter((card) => !card.classList.contains("hidden"))
+    .map((card) => {
+      const summary = getFeatureSummary(card);
+      const targets = new Set();
+      Object.values(summary).forEach((entry) =>
+        Object.keys(entry || {}).forEach((target) => targets.add(target)),
+      );
+      return {
+        name: card.getAttribute("data-name"),
+        href: card.getAttribute("href"),
+        isShield: card.classList.contains("shield"),
+        vendor: card.querySelector(".vendor")?.textContent || "",
+        arch: card.querySelector(".arch")?.textContent || "",
+        summary,
+        allTargets: [...targets],
+      };
+    });
+
+  const pinned = [...document.querySelectorAll("#hwcaps-tags .tag")].map((tag) => tag.textContent);
+  const present = new Set(rows.flatMap((row) => Object.keys(row.summary)));
+  const rest = [...present].filter((type) => !pinned.includes(type)).sort();
+  const columns = [...pinned, ...rest];
+
+  return {
+    rows,
+    pinned,
+    columns,
+    visibleColumns: columns.filter((type) => !hiddenColumns.has(type)),
+  };
+}
+
+function renderColumnPicker(columns, pinned) {
+  const key = columns.join(" ");
+  if (key === renderedColumnList) return;
+  renderedColumnList = key;
+
+  const list = document.getElementById("column-picker-list");
+  list.innerHTML = columns
+    .map((type) => {
+      const checked = hiddenColumns.has(type) ? "" : " checked";
+      const cls = pinned.includes(type) ? ' class="pinned"' : "";
+      return `<label${cls}><input type="checkbox" data-column="${escapeHTML(type)}"${checked}> ${escapeHTML(type)}</label>`;
+    })
+    .join("");
+
+  list.querySelectorAll("input[data-column]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const type = input.getAttribute("data-column");
+      input.checked ? hiddenColumns.delete(type) : hiddenColumns.add(type);
+      renderTable();
+    });
+  });
+}
+
+function setAllColumns(show) {
+  const { columns } = buildTableModel();
+  columns.forEach((type) => (show ? hiddenColumns.delete(type) : hiddenColumns.add(type)));
+  renderedColumnList = "";
+  renderTable();
+}
+
+function renderTable() {
+  if (displayMode !== "table" || tableRenderPending) return;
+  tableRenderPending = true;
+
+  requestAnimationFrame(() => {
+    tableRenderPending = false;
+
+    const { rows, pinned, columns, visibleColumns } = buildTableModel();
+    renderColumnPicker(columns, pinned);
+
+    const table = document.getElementById("catalog-table");
+    table.querySelector("thead").innerHTML =
+      "<tr><th class=\"name-col\">Name</th><th>Vendor</th><th>Architecture</th>" +
+      visibleColumns
+        .map((type) => `<th class="${pinned.includes(type) ? "pinned" : ""}">${escapeHTML(type)}</th>`)
+        .join("") +
+      "</tr>";
+
+    table.querySelector("tbody").innerHTML = rows
+      .map((row) => {
+        const kind = row.isShield ? ' <span class="shield-tag">Shield</span>' : "";
+        const cells = visibleColumns
+          .map((type) => `<td>${featureCellHTML(row.summary, type, row.allTargets)}</td>`)
+          .join("");
+        return (
+          `<tr><th class="name-col" scope="row"><a href="${escapeHTML(row.href)}">` +
+          `${escapeHTML(row.name)}</a>${kind}</th>` +
+          `<td>${escapeHTML(row.vendor)}</td><td>${escapeHTML(row.arch)}</td>${cells}</tr>`
+        );
+      })
+      .join("");
+  });
+}
+
+function exportTableCSV() {
+  const { rows, visibleColumns } = buildTableModel();
+  const quote = (value) => `"${String(value).replace(/"/g, '""')}"`;
+
+  const lines = [["Name", "Type", "Vendor", "Architecture", ...visibleColumns].map(quote)];
+  rows.forEach((row) => {
+    lines.push(
+      [
+        row.name,
+        row.isShield ? "Shield" : "Board",
+        row.vendor,
+        row.arch,
+        ...visibleColumns.map((type) => featureCellText(row.summary, type, row.allTargets)),
+      ].map(quote),
+    );
+  });
+
+  /* The BOM makes spreadsheet applications detect the file as UTF-8 */
+  const blob = new Blob(["﻿" + lines.map((line) => line.join(",")).join("\r\n")], {
+    type: "text/csv;charset=utf-8",
+  });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "zephyr-boards.csv";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(link.href);
 }
 
 function populateFormFromURL() {
@@ -63,6 +314,11 @@ function populateFormFromURL() {
     );
     updateMemorySlider(type);
   });
+
+  // Restore the view mode from URL
+  if (hashParams.has("view")) {
+    applyDisplayMode(hashParams.get("view"));
+  }
 
   // Restore visibility toggles from URL
   ["show-boards", "show-shields"].forEach((toggle) => {
@@ -132,6 +388,7 @@ function hashIndicatesFilteredCatalogView() {
     "ram-max",
     "flash-min",
     "flash-max",
+    "view",
   ]);
   for (const [key, value] of new URLSearchParams(window.location.hash.slice(1))) {
     if (key === "catalog") return true;
@@ -167,6 +424,8 @@ function updateURL() {
       ? hashParams.set(`${type}-max`, String(Math.ceil(maxBytes / MEMORY_KB)))
       : hashParams.delete(`${type}-max`);
   });
+
+  displayMode !== "card" ? hashParams.set("view", displayMode) : hashParams.delete("view");
 
   ["show-boards", "show-shields"].forEach((toggle) => {
     const isChecked = document.getElementById(toggle).checked;
@@ -869,4 +1128,5 @@ function filterBoards() {
 
   updateURL();
   updateBoardCount();
+  renderTable();
 }

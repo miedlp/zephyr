@@ -38,6 +38,7 @@
     {%- endfor -%}
     {{- all_compatibles|join(' ') -}}
   "
+  data-feature-summary="{{ feature_summaries[board_name] | tojson | forceescape }}"
   data-maintained="{{ board.maintained | tojson }}"
   tabindex="0">
   <div class="vendor">{{ vendors[board.vendor] }}</div>

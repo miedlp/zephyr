@@ -123,6 +123,33 @@ def _board_target_memory_block(
     return block
 
 
+def _board_feature_summary(board: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per feature type and build target: where the feature is located and how many instances.
+
+    Returns {feature_type: {target: {"locations": [...], "okay": N, "disabled": N}}}, used by the
+    table view of the board catalog (see board-catalog.js).
+    """
+    summary: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for target, payload in board["supported_features"].items():
+        for feature_type, compatibles in payload["features"].items():
+            locations: set[str] = set()
+            okay = 0
+            disabled = 0
+            for value in compatibles.values():
+                locations |= set(value["locations"])
+                okay += len(value.get("okay_nodes", []))
+                disabled += len(value.get("disabled_nodes", []))
+
+            summary.setdefault(feature_type, {})[target] = {
+                "locations": sorted(locations),
+                "okay": okay,
+                "disabled": disabled,
+            }
+
+    return summary
+
+
 def _board_catalog_xref(params: dict[str, str], *children: nodes.Node) -> addnodes.pending_xref:
     """Cross-reference to the board catalog with URL hash filters (see board-catalog.js)."""
     xref = addnodes.pending_xref(
@@ -833,6 +860,10 @@ class BoardCatalogDirective(SphinxDirective):
                 "board-catalog.html",
                 {
                     "boards": domain_data["boards"],
+                    "feature_summaries": {
+                        name: _board_feature_summary(board)
+                        for name, board in domain_data["boards"].items()
+                    },
                     "shields": domain_data["shields"],
                     "vendors": domain_data["vendors"],
                     "socs": domain_data["socs"],

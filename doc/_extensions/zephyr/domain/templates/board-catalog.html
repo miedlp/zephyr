@@ -135,13 +135,33 @@
     onclick="resetForm()">
     Reset Filters
   </button>
-  <button
-    id="toggle-compact"
-    class="btn btn-info fa fa-bars"
-    tabindex="0"
-    onclick="toggleDisplayMode(this)">
-    Switch to Compact View
-  </button>
+  <span class="view-switcher" role="group" aria-label="Catalog view">
+    <button
+      id="view-card"
+      class="btn btn-info fa fa-th"
+      tabindex="0"
+      aria-pressed="true"
+      onclick="setDisplayMode('card')">
+      Card View
+    </button>
+    <button
+      id="view-compact"
+      class="btn btn-info fa fa-bars"
+      tabindex="0"
+      aria-pressed="false"
+      onclick="setDisplayMode('compact')">
+      Compact View
+    </button>
+    <button
+      id="view-table"
+      class="btn btn-info fa fa-table"
+      tabindex="0"
+      aria-pressed="false"
+      onclick="setDisplayMode('table')"
+      {% if not hw_features_present %}disabled title="Hardware feature metadata is not available"{% endif %}>
+      Table View
+    </button>
+  </span>
 </div>
 
 <div id="nb-matches" style="text-align: center"></div>
@@ -154,6 +174,31 @@
   {% for shield_name, shield in shields | items | sort(attribute='1.full_name') -%}
   {% include "shield-card.html" %}
   {% endfor %}
+</div>
+
+<div id="table-options" class="hidden">
+  <details id="column-picker">
+    <summary>Columns</summary>
+    <div class="column-picker-actions">
+      <a href="#" onclick="setAllColumns(true); return false;">Show all</a> /
+      <a href="#" onclick="setAllColumns(false); return false;">Hide all</a>
+    </div>
+    <div id="column-picker-list"></div>
+  </details>
+  <button
+    id="export-csv"
+    class="btn btn-info fa fa-download"
+    tabindex="0"
+    onclick="exportTableCSV()">
+    Export CSV
+  </button>
+</div>
+
+<div id="catalog-table-wrapper" class="hidden">
+  <table id="catalog-table" class="catalog-table">
+    <thead></thead>
+    <tbody></tbody>
+  </table>
 </div>
 
 <script>
